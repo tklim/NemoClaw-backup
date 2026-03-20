@@ -33,6 +33,203 @@ info() { echo -e "${GREEN}>>>${NC} $1"; }
 warn() { echo -e "${YELLOW}>>>${NC} $1"; }
 fail() { echo -e "${RED}>>>${NC} $1"; exit 1; }
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ACTIVE_GATEWAY_FILE="${HOME:-/tmp}/.config/openshell/active_gateway"
+ACTIVE_GATEWAY_NAME=""
+
+if [ -f "$ACTIVE_GATEWAY_FILE" ]; then
+  ACTIVE_GATEWAY_NAME="$(tr -d '\r\n' < "$ACTIVE_GATEWAY_FILE" 2>/dev/null || true)"
+fi
+
+gateway_container_name() {
+  local gateway_name="${1:-nemoclaw}"
+  printf 'openshell-cluster-%s' "$gateway_name"
+}
+
+resolve_gateway_runtime_name() {
+  local gateway_name="${1:-nemoclaw}"
+  local container_name
+  local known_name
+
+  container_name="$(gateway_container_name "$gateway_name")"
+  if docker inspect "$container_name" > /dev/null 2>&1; then
+    printf '%s' "$gateway_name"
+    return 0
+  fi
+
+  for known_name in nemoclaw "${ACTIVE_GATEWAY_NAME:-}"; do
+    [ -n "$known_name" ] || continue
+    container_name="$(gateway_container_name "$known_name")"
+    if docker inspect "$container_name" > /dev/null 2>&1; then
+      printf '%s' "$known_name"
+      return 0
+    fi
+  done
+
+  printf '%s' "$gateway_name"
+}
+
+gateway_status_output() {
+  openshell status 2>&1 || true
+}
+
+repair_gateway_tls_if_needed() {
+  local gateway_name="${1:-nemoclaw}"
+
+  if bash "$SCRIPT_DIR/repair-openshell-tls.sh" "$gateway_name" > /dev/null 2>&1; then
+    return 0
+  fi
+
+  warn "Automatic OpenShell TLS repair failed for gateway '$gateway_name'"
+  return 1
+}
+
+gateway_needs_client_trust_refresh() {
+  local status
+  status="$(gateway_status_output)"
+  [[ "$status" == *"UnknownIssuer"* || "$status" == *"tls handshake eof"* || "$status" == *"invalid peer certificate"* ]]
+}
+
+refresh_local_gateway_trust() {
+  local gateway_name="${1:-nemoclaw}"
+  local local_name="${gateway_name}-local-fixed"
+  local endpoint="https://127.0.0.1:8080"
+
+  if openshell gateway add --local --name "$local_name" "$endpoint" > /dev/null 2>&1; then
+    info "Refreshed local OpenShell TLS client certificates"
+    return 0
+  fi
+
+  local add_output
+  add_output="$(openshell gateway add --local --name "$local_name" "$endpoint" 2>&1 || true)"
+  if echo "$add_output" | grep -qi "AlreadyExists"; then
+    warn "Gateway '$local_name' already exists but trust refresh is still needed."
+    warn "Remove the stale gateway entry and re-run setup if TLS errors persist."
+  else
+    warn "Failed to refresh local OpenShell trust: $(echo "$add_output" | tail -1)"
+  fi
+  return 1
+}
+
+set_active_gateway_name() {
+  local gateway_name="$1"
+  mkdir -p "$(dirname "$ACTIVE_GATEWAY_FILE")"
+  printf '%s\n' "$gateway_name" > "$ACTIVE_GATEWAY_FILE"
+}
+
+ensure_gateway_metadata() {
+  local gateway_name="$1"
+  local gateway_dir="$HOME/.config/openshell/gateways/$gateway_name"
+
+  mkdir -p "$gateway_dir"
+  if [ ! -f "$gateway_dir/metadata.json" ]; then
+    cat > "$gateway_dir/metadata.json" <<EOF
+{
+  "name": "$gateway_name",
+  "gateway_endpoint": "https://127.0.0.1:8080",
+  "is_remote": false,
+  "gateway_port": 0,
+  "auth_mode": "mtls"
+}
+EOF
+  fi
+}
+
+align_active_gateway_with_runtime() {
+  local requested_name="${1:-nemoclaw}"
+  local runtime_name
+
+  runtime_name="$(resolve_gateway_runtime_name "$requested_name")"
+  ensure_gateway_metadata "$runtime_name"
+  set_active_gateway_name "$runtime_name"
+  ACTIVE_GATEWAY_NAME="$runtime_name"
+}
+
+patch_gateway_pull_policy_if_needed() {
+  local gateway_name
+  local container_name
+  local pull_policy
+
+  gateway_name="$(resolve_gateway_runtime_name "${1:-nemoclaw}")"
+  container_name="$(gateway_container_name "$gateway_name")"
+  if ! docker inspect "$container_name" > /dev/null 2>&1; then
+    return 0
+  fi
+
+  if ! docker exec "$container_name" kubectl get statefulset -n openshell openshell > /dev/null 2>&1; then
+    return 0
+  fi
+
+  pull_policy="$(docker exec "$container_name" kubectl get statefulset -n openshell openshell -o jsonpath='{.spec.template.spec.containers[0].imagePullPolicy}' 2>/dev/null || true)"
+  if [ "$pull_policy" = "IfNotPresent" ]; then
+    return 0
+  fi
+
+  docker exec "$container_name" kubectl patch statefulset -n openshell openshell --type strategic \
+    -p '{"spec":{"template":{"spec":{"containers":[{"name":"openshell","imagePullPolicy":"IfNotPresent"}]}}}}' > /dev/null 2>&1 || true
+}
+
+sync_gateway_image_into_cluster() {
+  local gateway_name
+  local container_name
+  local host_image="ghcr.io/nvidia/openshell/gateway:0.0.9"
+  local arch
+  local platform
+  local tmp_tar=""
+
+  gateway_name="$(resolve_gateway_runtime_name "${1:-nemoclaw}")"
+  container_name="$(gateway_container_name "$gateway_name")"
+  if ! docker inspect "$container_name" > /dev/null 2>&1; then
+    return 0
+  fi
+
+  if ! docker image inspect "$host_image" > /dev/null 2>&1; then
+    return 0
+  fi
+
+  arch="$(docker exec "$container_name" uname -m 2>/dev/null || true)"
+  case "$arch" in
+    x86_64) platform="linux/amd64" ;;
+    aarch64|arm64) platform="linux/arm64" ;;
+    *) return 0 ;;
+  esac
+
+  tmp_tar="$(mktemp /tmp/openshell-gateway-XXXXXX.tar)"
+  trap '[ -n "$tmp_tar" ] && rm -f "$tmp_tar"' RETURN
+  docker save -o "$tmp_tar" "$host_image" > /dev/null 2>&1
+  docker cp "$tmp_tar" "$container_name:/tmp/openshell-gateway.tar" > /dev/null 2>&1
+  docker exec "$container_name" sh -lc \
+    "ctr -n k8s.io images import --local --platform $platform /tmp/openshell-gateway.tar && rm -f /tmp/openshell-gateway.tar" \
+    > /dev/null 2>&1 || true
+}
+
+stabilize_gateway_runtime() {
+  local gateway_name
+  local container_name
+
+  gateway_name="$(resolve_gateway_runtime_name "${1:-nemoclaw}")"
+  container_name="$(gateway_container_name "$gateway_name")"
+  if ! docker inspect "$container_name" > /dev/null 2>&1; then
+    return 0
+  fi
+
+  # Wait briefly for the Helm chart to create the openshell namespace/statefulset.
+  for _ in $(seq 1 45); do
+    if docker exec "$container_name" kubectl get statefulset -n openshell openshell > /dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+  done
+
+  patch_gateway_pull_policy_if_needed "$gateway_name"
+  sync_gateway_image_into_cluster "$gateway_name"
+
+  if docker exec "$container_name" kubectl get pod -n openshell openshell-0 > /dev/null 2>&1; then
+    docker exec "$container_name" kubectl delete pod -n openshell openshell-0 --grace-period=0 --force > /dev/null 2>&1 || true
+  fi
+}
+
 upsert_provider() {
   local name="$1"
   local type="$2"
@@ -68,25 +265,47 @@ command -v openshell > /dev/null || fail "openshell CLI not found. Install the b
 command -v docker > /dev/null || fail "docker not found"
 [ -n "${NVIDIA_API_KEY:-}" ] || fail "NVIDIA_API_KEY not set. Get one from build.nvidia.com"
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-# 1. Gateway — always start fresh to avoid stale state
-info "Starting OpenShell gateway..."
-openshell gateway destroy -g nemoclaw > /dev/null 2>&1 || true
-GATEWAY_ARGS=(--name nemoclaw)
-command -v nvidia-smi > /dev/null 2>&1 && GATEWAY_ARGS+=(--gpu)
-openshell gateway start "${GATEWAY_ARGS[@]}" 2>&1 | grep -E "Gateway|✓|Error|error" || true
-
-# Verify gateway is actually healthy (may need a moment after start)
-for i in 1 2 3 4 5; do
-  if openshell status 2>&1 | grep -q "Connected"; then
-    break
+# 1. Gateway — reuse a healthy existing connection when available.
+if gateway_status_output | grep -q "Connected"; then
+  info "Reusing existing connected OpenShell gateway"
+  align_active_gateway_with_runtime "${ACTIVE_GATEWAY_NAME:-nemoclaw}"
+else
+  GATEWAY_NAME="${ACTIVE_GATEWAY_NAME:-nemoclaw}"
+  info "Starting OpenShell gateway '${GATEWAY_NAME}'..."
+  # Preserve gateway state and local image caches. Destroying the gateway here
+  # forces large OpenShell image re-downloads and discards recoverable state.
+  GATEWAY_ARGS=(--name "$GATEWAY_NAME")
+  command -v nvidia-smi > /dev/null 2>&1 && GATEWAY_ARGS+=(--gpu)
+  openshell gateway start "${GATEWAY_ARGS[@]}" 2>&1 | grep -E "Gateway|✓|Error|error" || true
+  align_active_gateway_with_runtime "$GATEWAY_NAME"
+  repair_gateway_tls_if_needed "$GATEWAY_NAME" || true
+  stabilize_gateway_runtime "$GATEWAY_NAME" || true
+  if gateway_needs_client_trust_refresh; then
+    refresh_local_gateway_trust "$GATEWAY_NAME" || true
   fi
-  [ "$i" -eq 5 ] && fail "Gateway failed to start. Check 'openshell gateway info' and Docker logs."
-  sleep 2
-done
-info "Gateway is healthy"
+
+  # Verify gateway is actually healthy (may need a moment after start)
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if gateway_status_output | grep -q "Connected"; then
+      break
+    fi
+    if [ "$i" -eq 3 ]; then
+      repair_gateway_tls_if_needed "$GATEWAY_NAME" || true
+      if gateway_needs_client_trust_refresh; then
+        refresh_local_gateway_trust "$GATEWAY_NAME" || true
+      fi
+    fi
+    if [ "$i" -eq 5 ]; then
+      stabilize_gateway_runtime "$GATEWAY_NAME" || true
+      if gateway_needs_client_trust_refresh; then
+        refresh_local_gateway_trust "$GATEWAY_NAME" || true
+      fi
+    fi
+    [ "$i" -eq 15 ] && fail "Gateway failed to start. Check 'openshell gateway info' and Docker logs."
+    sleep 2
+  done
+  info "Gateway is healthy"
+fi
 
 # 2. CoreDNS fix (Colima only)
 if [ -S "$HOME/.colima/default/docker.sock" ]; then
@@ -198,6 +417,16 @@ if ! echo "$SANDBOX_LINE" | grep -q "Ready"; then
   fi
   fail "Sandbox created but not Ready (phase: ${SANDBOX_PHASE:-unknown}). Check 'openshell sandbox get nemoclaw'."
 fi
+
+# Register the sandbox in NemoClaw's local registry so `nemoclaw list` and
+# `nemoclaw status` can discover sandboxes created through this host script.
+node <<'EOF'
+const registry = require('./bin/lib/registry');
+registry.registerSandbox({
+  name: 'nemoclaw',
+  provider: 'nvidia-nim',
+});
+EOF
 
 # 6. Done
 echo ""

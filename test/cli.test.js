@@ -3,25 +3,38 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { execSync } = require("child_process");
+const { spawnSync } = require("child_process");
 const path = require("path");
 
 const CLI = path.join(__dirname, "..", "bin", "nemoclaw.js");
 
+function canSpawnNode() {
+  const probe = spawnSync(process.execPath, ["-e", "process.exit(0)"], {
+    encoding: "utf-8",
+    timeout: 5000,
+  });
+  return probe.error?.code !== "EPERM";
+}
+
 function run(args) {
-  try {
-    const out = execSync(`node "${CLI}" ${args}`, {
-      encoding: "utf-8",
-      timeout: 10000,
-      env: { ...process.env, HOME: "/tmp/nemoclaw-cli-test-" + Date.now() },
-    });
-    return { code: 0, out };
-  } catch (err) {
-    return { code: err.status, out: (err.stdout || "") + (err.stderr || "") };
-  }
+  const parsedArgs = args ? args.split(/\s+/).filter(Boolean) : [];
+  const result = spawnSync(process.execPath, [CLI, ...parsedArgs], {
+    encoding: "utf-8",
+    timeout: 10000,
+    env: { ...process.env, HOME: "/tmp/nemoclaw-cli-test-" + Date.now() },
+  });
+  return {
+    code: result.status,
+    out: (result.stdout || "") + (result.stderr || ""),
+  };
 }
 
 describe("CLI dispatch", () => {
+  if (!canSpawnNode()) {
+    it("skips when subprocess execution is blocked by the environment", { skip: "node subprocesses unavailable" }, () => {});
+    return;
+  }
+
   it("help exits 0 and shows sections", () => {
     const r = run("help");
     assert.equal(r.code, 0);

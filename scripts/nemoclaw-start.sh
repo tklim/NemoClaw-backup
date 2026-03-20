@@ -15,6 +15,11 @@ NEMOCLAW_CMD=("$@")
 CHAT_UI_URL="${CHAT_UI_URL:-http://127.0.0.1:18789}"
 PUBLIC_PORT=18789
 
+# Recovery paths such as `kubectl exec` can enter the sandbox as root with
+# HOME=/root. NemoClaw's state must live under /sandbox so reconnects and
+# backups target the same OpenClaw directory regardless of entrypoint.
+export HOME=/sandbox
+
 fix_openclaw_config() {
   python3 - <<'PYCFG'
 import json

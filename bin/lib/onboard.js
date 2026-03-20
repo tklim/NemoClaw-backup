@@ -45,6 +45,10 @@ function installOpenshell() {
   return isOpenshellInstalled();
 }
 
+function repairGatewayTlsIfNeeded(gatewayName) {
+  return run(`bash "${path.join(SCRIPTS, "repair-openshell-tls.sh")}" "${gatewayName}"`, { ignoreError: true });
+}
+
 // ── Step 1: Preflight ────────────────────────────────────────────
 
 async function preflight() {
@@ -87,26 +91,40 @@ async function preflight() {
 async function startGateway(gpu) {
   step(2, 7, "Starting OpenShell gateway");
 
-  // Destroy old gateway
-  run("openshell gateway destroy -g nemoclaw 2>/dev/null || true", { ignoreError: true });
+  const status = runCapture("openshell status 2>&1", { ignoreError: true });
+  if (status.includes("Connected")) {
+    console.log("  ✓ Reusing existing connected OpenShell gateway");
+    return;
+  }
 
-  const gwArgs = ["--name", "nemoclaw"];
+  const activeGatewayFile = path.join(process.env.HOME || "/tmp", ".config", "openshell", "active_gateway");
+  const activeGateway = fs.existsSync(activeGatewayFile)
+    ? fs.readFileSync(activeGatewayFile, "utf8").trim()
+    : "";
+  const gatewayName = activeGateway || "nemoclaw";
+  const gwArgs = ["--name", gatewayName];
   // Do NOT pass --gpu here. On DGX Spark (and most GPU hosts), inference is
   // routed through a host-side provider (Ollama, vLLM, or cloud API) — the
   // sandbox itself does not need direct GPU access. Passing --gpu causes
   // FailedPrecondition errors when the gateway's k3s device plugin cannot
   // allocate GPUs. See: https://build.nvidia.com/spark/nemoclaw/instructions
 
-  run(`openshell gateway start ${gwArgs.join(" ")}`, { ignoreError: false });
+  run(`openshell gateway start ${gwArgs.join(" ")} 2>&1 | grep -E "Gateway|✓|Error|error" || true`, {
+    ignoreError: true,
+  });
+  repairGatewayTlsIfNeeded(gatewayName);
 
   // Verify health
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 10; i++) {
     const status = runCapture("openshell status 2>&1", { ignoreError: true });
     if (status.includes("Connected")) {
       console.log("  ✓ Gateway is healthy");
       break;
     }
-    if (i === 4) {
+    if (i === 2) {
+      repairGatewayTlsIfNeeded(gatewayName);
+    }
+    if (i === 9) {
       console.error("  Gateway failed to start. Run: openshell gateway info");
       process.exit(1);
     }

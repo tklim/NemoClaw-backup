@@ -26,6 +26,119 @@ const GLOBAL_COMMANDS = new Set([
   "help", "--help", "-h",
 ]);
 
+function getDefaultSandboxName() {
+  return registry.getDefault();
+}
+
+function captureTrimmed(command) {
+  const out = runCapture(command, { ignoreError: true });
+  return typeof out === "string" ? out.trim() : "";
+}
+
+function getOpenShellPodCreationTimestamp(podName) {
+  const containerName = "openshell-cluster-nemoclaw";
+  const command = [
+    "docker exec",
+    containerName,
+    "kubectl get pod -n openshell",
+    podName,
+    "-o jsonpath='{.metadata.creationTimestamp}'",
+  ].join(" ");
+  return captureTrimmed(command).replace(/^'+|'+$/g, "");
+}
+
+function sandboxNeedsReconnectRepairAfterGatewayRestart(sandboxName) {
+  if (sandboxName !== "nemoclaw") {
+    return false;
+  }
+
+  const gatewayCreatedAt = getOpenShellPodCreationTimestamp("openshell-0");
+  const sandboxCreatedAt = getOpenShellPodCreationTimestamp(sandboxName);
+  if (!gatewayCreatedAt || !sandboxCreatedAt) {
+    return false;
+  }
+
+  const gatewayMs = Date.parse(gatewayCreatedAt);
+  const sandboxMs = Date.parse(sandboxCreatedAt);
+  if (!Number.isFinite(gatewayMs) || !Number.isFinite(sandboxMs)) {
+    return false;
+  }
+
+  // OpenShell 0.0.9 leaves existing sandboxes in a logically "Ready" state
+  // across host reboots even when the in-cluster gateway pod is recreated.
+  // Those older sandbox runtimes can reject the SSH tunnel handshake from
+  // the new gateway. This only signals that reconnect repair may be needed;
+  // it must not imply destructive sandbox recreation by default because the
+  // sandbox stores OpenClaw state in the container writable layer.
+  return gatewayMs > sandboxMs;
+}
+
+function allowDestructiveReconnectRepair() {
+  return process.env.NEMOCLAW_ALLOW_DESTRUCTIVE_REPAIR === "1";
+}
+
+function printReconnectRepairWarning(sandboxName) {
+  console.error("");
+  console.error(`  Sandbox '${sandboxName}' predates the current OpenShell gateway pod.`);
+  console.error("  After host reboot, OpenShell may reject sandbox SSH handshakes until the");
+  console.error("  sandbox is recreated. Automatic recreation is disabled by default because");
+  console.error("  it would discard /sandbox state such as ~/.openclaw.");
+  console.error("");
+  console.error("  Non-destructive next step:");
+  console.error(`    openshell sandbox connect "${sandboxName}"`);
+  console.error("");
+  console.error("  If interactive connect still fails and you accept losing sandbox-local state,");
+  console.error("  rerun with:");
+  console.error(`    NEMOCLAW_ALLOW_DESTRUCTIVE_REPAIR=1 nemoclaw ${sandboxName} connect`);
+  console.error("");
+}
+
+function tryRawOpenShellConnect(sandboxName) {
+  console.log("");
+  console.log("  Falling back to raw OpenShell connect to preserve sandbox state...");
+  console.log("");
+  const result = spawnSync(
+    "openshell",
+    ["sandbox", "connect", sandboxName],
+    { stdio: "inherit" },
+  );
+  return result.status || 0;
+}
+
+function tryKubectlExecConnect(sandboxName) {
+  console.log("");
+  console.log("  Falling back to direct pod exec to preserve sandbox state...");
+  console.log("");
+  const result = spawnSync(
+    "docker",
+    [
+      "exec",
+      "-it",
+      "openshell-cluster-nemoclaw",
+      "kubectl",
+      "exec",
+      "-it",
+      "-n",
+      "openshell",
+      sandboxName,
+      "--",
+      "/bin/bash",
+      "-lc",
+      "nemoclaw-start >/tmp/nemoclaw-start.log 2>&1 || true; exec bash -l",
+    ],
+    { stdio: "inherit" },
+  );
+  return result.status || 0;
+}
+
+async function recreateDefaultSandboxForReconnect() {
+  await ensureApiKey();
+  console.log("");
+  console.log("  Recreating the NemoClaw sandbox to repair the post-reboot OpenShell SSH handshake...");
+  console.log("");
+  run(`bash "${SCRIPTS}/setup.sh"`);
+}
+
 // ── Commands ─────────────────────────────────────────────────────
 
 async function onboard() {
@@ -134,11 +247,23 @@ async function deploy(instanceName) {
 
 async function start() {
   await ensureApiKey();
-  run(`bash "${SCRIPTS}/start-services.sh"`);
+  const sandboxName = getDefaultSandboxName();
+  if (!sandboxName) {
+    console.error("  No default sandbox registered. Run `nemoclaw onboard` first.");
+    process.exit(1);
+  }
+  run(`bash "${SCRIPTS}/start-services.sh" --sandbox "${sandboxName}"`);
 }
 
 function stop() {
-  run(`bash "${SCRIPTS}/start-services.sh" --stop`);
+  const sandboxName = getDefaultSandboxName();
+  if (!sandboxName) {
+    console.log("");
+    console.log("  No default sandbox registered.");
+    console.log("");
+    return;
+  }
+  run(`bash "${SCRIPTS}/start-services.sh" --sandbox "${sandboxName}" --stop`);
 }
 
 function showStatus() {
@@ -156,7 +281,11 @@ function showStatus() {
   }
 
   // Show service status
-  run(`bash "${SCRIPTS}/start-services.sh" --status`);
+  if (defaultSandbox) {
+    run(`bash "${SCRIPTS}/start-services.sh" --sandbox "${defaultSandbox}" --status`);
+  } else {
+    run(`bash "${SCRIPTS}/start-services.sh" --status`);
+  }
 }
 
 function listSandboxes() {
@@ -186,10 +315,68 @@ function listSandboxes() {
 
 // ── Sandbox-scoped actions ───────────────────────────────────────
 
-function sandboxConnect(sandboxName) {
+async function sandboxConnect(sandboxName) {
+  const reconnectRepairNeeded = sandboxNeedsReconnectRepairAfterGatewayRestart(sandboxName);
+  if (reconnectRepairNeeded && allowDestructiveReconnectRepair()) {
+    await recreateDefaultSandboxForReconnect();
+  }
+
   // Ensure port forward is alive before connecting
   run(`openshell forward start --background 18789 "${sandboxName}" 2>/dev/null || true`, { ignoreError: true });
-  run(`openshell sandbox connect "${sandboxName}"`);
+  const sshConfig = runCapture(`openshell sandbox ssh-config "${sandboxName}"`, { ignoreError: true });
+  if (!sshConfig) {
+    run(`openshell sandbox connect "${sandboxName}"`);
+    return;
+  }
+
+  const confPath = path.join(os.tmpdir(), `nemoclaw-connect-${sandboxName}-${Date.now()}.ssh`);
+  fs.writeFileSync(confPath, sshConfig, { mode: 0o600 });
+
+  // Run the sandbox bootstrap every time before handing control to the user.
+  // `nemoclaw-start` is idempotent enough for reconnects and ensures the
+  // OpenClaw gateway/token exist before `openclaw tui` is used interactively.
+  const remoteCmd = "bash -lc 'nemoclaw-start >/tmp/nemoclaw-start.log 2>&1 || true; exec bash -l'";
+  try {
+    const result = spawnSync(
+      "ssh",
+      ["-t", "-F", confPath, `openshell-${sandboxName}`, remoteCmd],
+      { stdio: "inherit" },
+    );
+    if (result.status !== 0) {
+      if (result.status === 255 && sandboxName === "nemoclaw" && allowDestructiveReconnectRepair()) {
+        await recreateDefaultSandboxForReconnect();
+        const retryConfig = runCapture(`openshell sandbox ssh-config "${sandboxName}"`, { ignoreError: true });
+        if (retryConfig) {
+          fs.writeFileSync(confPath, retryConfig, { mode: 0o600 });
+        }
+        const retry = spawnSync(
+          "ssh",
+          ["-t", "-F", confPath, `openshell-${sandboxName}`, remoteCmd],
+          { stdio: "inherit" },
+        );
+        if (retry.status === 0) {
+          return;
+        }
+        console.error(`  Command failed (exit ${retry.status}): ssh -t -F "${confPath}" "openshell-${sandboxName}" ...`);
+        process.exit(retry.status || 1);
+      }
+      if (result.status === 255 && reconnectRepairNeeded && !allowDestructiveReconnectRepair()) {
+        const rawStatus = tryRawOpenShellConnect(sandboxName);
+        if (rawStatus === 0) {
+          return;
+        }
+        const execStatus = tryKubectlExecConnect(sandboxName);
+        if (execStatus === 0) {
+          return;
+        }
+        printReconnectRepairWarning(sandboxName);
+      }
+      console.error(`  Command failed (exit ${result.status}): ssh -t -F "${confPath}" "openshell-${sandboxName}" ...`);
+      process.exit(result.status || 1);
+    }
+  } finally {
+    fs.unlinkSync(confPath);
+  }
 }
 
 function sandboxStatus(sandboxName) {
@@ -335,7 +522,7 @@ const [cmd, ...args] = process.argv.slice(2);
     const actionArgs = args.slice(1);
 
     switch (action) {
-      case "connect":     sandboxConnect(cmd); break;
+      case "connect":     await sandboxConnect(cmd); break;
       case "status":      sandboxStatus(cmd); break;
       case "logs":        sandboxLogs(cmd, actionArgs.includes("--follow")); break;
       case "policy-add":  await sandboxPolicyAdd(cmd); break;

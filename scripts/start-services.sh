@@ -18,8 +18,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DASHBOARD_PORT="${DASHBOARD_PORT:-18789}"
 
+resolve_default_sandbox() {
+  node -e "const registry=require('./bin/lib/registry'); process.stdout.write(registry.getDefault() || 'nemoclaw');" 2>/dev/null || printf 'nemoclaw'
+}
+
 # ── Parse flags ──────────────────────────────────────────────────
-SANDBOX_NAME="${NEMOCLAW_SANDBOX:-default}"
+SANDBOX_NAME="${NEMOCLAW_SANDBOX:-$(resolve_default_sandbox)}"
 ACTION="start"
 
 while [ $# -gt 0 ]; do
@@ -141,6 +145,7 @@ do_start() {
   # Telegram bridge (only if token provided)
   if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
     start_service telegram-bridge \
+      env SANDBOX_NAME="$SANDBOX_NAME" \
       node "$REPO_DIR/scripts/telegram-bridge.js"
   fi
 
